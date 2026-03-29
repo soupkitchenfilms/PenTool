@@ -21,8 +21,12 @@ static const int kPyEvalInput = 258;
 #include <QSlider>
 #include <QToolButton>
 #include <QWheelEvent>
+#ifdef _WIN32
 #include <windows.h>
 #include <windowsx.h>
+#else
+#include <dlfcn.h>
+#endif
 
 // ==========================================================================
 // NukePy — runtime Python API loader
@@ -54,6 +58,7 @@ namespace NukePy {
     static bool init() {
         if (tried) return ready;
         tried = true;
+#ifdef _WIN32
         HMODULE hPy = nullptr;
         for (int v = 15; v >= 8 && !hPy; --v) {
             char buf[32]; snprintf(buf, sizeof(buf), "python3%d.dll", v);
@@ -61,6 +66,12 @@ namespace NukePy {
         }
         if (!hPy) return false;
 #define BIND(var, sym) var = (decltype(var))GetProcAddress(hPy, sym)
+#else
+        // On Linux, Python is already loaded into the process by Nuke.
+        // Use RTLD_DEFAULT to find symbols in the current process.
+        void* hPy = RTLD_DEFAULT;
+#define BIND(var, sym) var = (decltype(var))dlsym(hPy, sym)
+#endif
         BIND(gilEnsure,"PyGILState_Ensure"); BIND(gilRelease,"PyGILState_Release");
         BIND(addModule,"PyImport_AddModule"); BIND(getDict,"PyModule_GetDict");
         BIND(runString,"PyRun_StringFlags");  BIND(floatVal,"PyFloat_AsDouble");
@@ -260,11 +271,13 @@ PenOverlay::PenOverlay(QWidget* dagViewport, AnnotationNode* node)
 PenOverlay::~PenOverlay() { delete m_toolbar; }
 
 // --------------------------------------------------------------------------
-// Get the Win32 HWND of the DAG viewport for PostMessage forwarding
+// Get the DAG viewport widget for event forwarding
 // --------------------------------------------------------------------------
+#ifdef _WIN32
 static HWND dagHwnd(QWidget* dag) {
     return dag ? (HWND)dag->winId() : nullptr;
 }
+#endif
 
 // --------------------------------------------------------------------------
 // 60fps poll
@@ -410,7 +423,8 @@ void PenOverlay::mouseReleaseEvent(QMouseEvent* e) {
 }
 
 void PenOverlay::wheelEvent(QWheelEvent* e) {
-    // Forward scroll wheel to DAG's native HWND
+    if (!m_dagViewport) { e->ignore(); return; }
+#ifdef _WIN32
     HWND hw = dagHwnd(m_dagViewport);
     if (!hw) { e->ignore(); return; }
     POINT pt;
@@ -421,6 +435,16 @@ void PenOverlay::wheelEvent(QWheelEvent* e) {
         (short)(delta));
     const LPARAM lp = MAKELPARAM(pt.x, pt.y);
     PostMessage(hw, WM_MOUSEWHEEL, wp, lp);
+#else
+    // Forward wheel event to DAG viewport via Qt event system
+    QWheelEvent fwd(
+        m_dagViewport->mapFromGlobal(e->globalPosition().toPoint()),
+        e->globalPosition(),
+        e->pixelDelta(), e->angleDelta(),
+        e->buttons(), e->modifiers(),
+        e->phase(), e->inverted());
+    QApplication::sendEvent(m_dagViewport, &fwd);
+#endif
     e->accept();
 }
 
@@ -438,6 +462,8 @@ void PenOverlay::keyPressEvent(QKeyEvent* e) {
 }
 
 void PenOverlay::forwardMousePress(QMouseEvent* e) {
+    if (!m_dagViewport) return;
+#ifdef _WIN32
     HWND hw = dagHwnd(m_dagViewport);
     if (!hw) return;
     POINT pt;
@@ -449,6 +475,13 @@ void PenOverlay::forwardMousePress(QMouseEvent* e) {
     else if (e->button() == Qt::RightButton) { msg = WM_RBUTTONDOWN; wp = MK_RBUTTON; }
     else if (e->button() == Qt::LeftButton) { msg = WM_LBUTTONDOWN; wp = MK_LBUTTON; }
     if (msg) PostMessage(hw, msg, wp, MAKELPARAM(pt.x, pt.y));
+#else
+    // Forward mouse press to DAG viewport via Qt event system
+    QPoint localPos = m_dagViewport->mapFromGlobal(e->globalPosition().toPoint());
+    QMouseEvent fwd(QEvent::MouseButtonPress, localPos, e->globalPosition(),
+                    e->button(), e->buttons(), e->modifiers());
+    QApplication::sendEvent(m_dagViewport, &fwd);
+#endif
 }
 
 // --------------------------------------------------------------------------
